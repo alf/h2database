@@ -74,6 +74,7 @@ public class TestTransactionStore extends TestBase {
         testRollbackToSavepointDuringWait(true, true);
         testRollbackToSavepointDuringWait(false, false);
         testRollbackToSavepointDuringWait(true, false);
+        testVolatileMapUndoLog();
     }
 
     private void testHCLFKey() {
@@ -957,6 +958,88 @@ public class TestTransactionStore extends TestBase {
             }
             long chunks = s.getLayoutMap().keySet().stream().filter(k -> k.startsWith("chunk.")).count();
             assertTrue("chunks: " + chunks, chunks < 200);
+        }
+        FileUtils.delete(fileName);
+    }
+
+    private void testVolatileMapUndoLog() {
+        String fileName = getBaseDir() + "/testVolatileMapUndoLog.h3";
+        FileUtils.delete(fileName);
+        try (MVStore s = new MVStore.Builder().fileName(fileName).autoCommitDisabled().open()) {
+            TransactionStore ts = new TransactionStore(s);
+            ts.init();
+
+            // changes to a volatile map leave the persistent undo log empty, even when a version is stored
+            Transaction tx = ts.begin();
+            TransactionMap<Long, String> v = tx.openMap("volatile", LongDataType.INSTANCE, StringDataType.INSTANCE);
+            v.map.setVolatile(true);
+            for (long key = 0; key < 100; key++) {
+                v.put(key, "a" + key);
+            }
+            s.commit();
+            String undoLogName = TransactionStore.UNDO_LOG_NAME_PREFIX + "." + tx.getId();
+            assertTrue(s.openMap(undoLogName).isEmpty());
+            assertEquals(100, v.sizeAsLong());
+
+            Transaction other = ts.begin();
+            TransactionMap<Long, String> seen = other.openMap("volatile", LongDataType.INSTANCE,
+                    StringDataType.INSTANCE);
+            assertEquals(0, seen.sizeAsLong());
+            other.commit();
+
+            // a savepoint rolls back changes to both kinds of map, interleaved
+            TransactionMap<Long, String> p = tx.openMap("persistent", LongDataType.INSTANCE,
+                    StringDataType.INSTANCE);
+            p.put(1L, "p1");
+            long savepoint = tx.setSavepoint();
+            v.put(0L, "b0");
+            p.put(1L, "p2");
+            v.remove(1L);
+            p.put(2L, "p3");
+            v.put(100L, "b100");
+            tx.rollbackToSavepoint(savepoint);
+            assertEquals("a0", v.get(0L));
+            assertEquals("a1", v.get(1L));
+            assertNull(v.get(100L));
+            assertEquals("p1", p.get(1L));
+            assertNull(p.get(2L));
+            assertEquals(100, v.sizeAsLong());
+
+            // the latest change is undone from whichever undo log holds it
+            v.put(5L, "c5");
+            p.put(3L, "p4");
+            v.put(6L, "c6");
+            tx.commit();
+
+            tx = ts.begin();
+            v = tx.openMap("volatile", LongDataType.INSTANCE, StringDataType.INSTANCE);
+            p = tx.openMap("persistent", LongDataType.INSTANCE, StringDataType.INSTANCE);
+            assertEquals("c5", v.get(5L));
+            assertEquals("c6", v.get(6L));
+            assertEquals("p4", p.get(3L));
+            assertEquals(100, v.sizeAsLong());
+
+            // a rollback restores both
+            v.remove(5L);
+            p.remove(3L);
+            v.put(200L, "d200");
+            tx.rollback();
+
+            tx = ts.begin();
+            v = tx.openMap("volatile", LongDataType.INSTANCE, StringDataType.INSTANCE);
+            p = tx.openMap("persistent", LongDataType.INSTANCE, StringDataType.INSTANCE);
+            assertEquals("c5", v.get(5L));
+            assertNull(v.get(200L));
+            assertEquals("p4", p.get(3L));
+            tx.commit();
+        }
+        // the volatile undo logs do not outlive the store
+        try (MVStore s = new MVStore.Builder().fileName(fileName).autoCommitDisabled().open()) {
+            TransactionStore ts = new TransactionStore(s);
+            ts.init();
+            for (String name : s.getMapNames()) {
+                assertFalse(name, name.startsWith("volatileUndoLog."));
+            }
         }
         FileUtils.delete(fileName);
     }

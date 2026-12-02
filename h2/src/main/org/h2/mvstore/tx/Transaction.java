@@ -398,13 +398,13 @@ public final class Transaction {
     /**
      * Add a log entry.
      *
-     * @param mapId the map ID this change belongs to
+     * @param map the map this change belongs to
      * @param key the key of the changed entry
      * @param oldValue the old value of the changed entry
      *
      * @return key for the newly added undo log entry
      */
-    <K,V> long log(int mapId, K key, VersionedValue<V> oldValue) {
+    <K,V> long log(MVMap<K,VersionedValue<V>> map, K key, VersionedValue<V> oldValue) {
         long currentState = statusAndLogId.getAndIncrement();
         long logId = getLogId(currentState);
         if (logId >= LOG_ID_LIMIT) {
@@ -415,7 +415,8 @@ public final class Transaction {
         }
         int currentStatus = getStatus(currentState);
         checkOpen(currentStatus);
-        long undoKey = store.addUndoLogRecord(transactionId, logId, new Record<>(mapId, key, oldValue));
+        long undoKey = store.addUndoLogRecord(transactionId, logId, new Record<>(map.getId(), key, oldValue),
+                map.isVolatile());
         return undoKey;
     }
 

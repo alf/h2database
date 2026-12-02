@@ -25,7 +25,7 @@ class TxDecisionMaker<K,V> extends MVMap.DecisionMaker<VersionedValue<V>> {
     /**
      * Map to decide upon
      */
-    private final int            mapId;
+    private final MVMap<K,VersionedValue<V>> map;
 
     /**
      * Key for the map entry to decide upon
@@ -57,8 +57,8 @@ class TxDecisionMaker<K,V> extends MVMap.DecisionMaker<VersionedValue<V>> {
     private       MVMap.Decision decision;
     private       V              lastValue;
 
-    TxDecisionMaker(int mapId, Transaction transaction) {
-        this.mapId = mapId;
+    TxDecisionMaker(MVMap<K,VersionedValue<V>> map, Transaction transaction) {
+        this.map = map;
         this.transaction = transaction;
     }
 
@@ -160,7 +160,7 @@ class TxDecisionMaker<K,V> extends MVMap.DecisionMaker<VersionedValue<V>> {
      * @return {@link org.h2.mvstore.MVMap.Decision#PUT}
      */
     MVMap.Decision logAndDecideToPut(VersionedValue<V> valueToLog, V lastValue) {
-        undoKey = transaction.log(mapId, key, valueToLog);
+        undoKey = transaction.log(map, key, valueToLog);
         this.lastValue = lastValue;
         return setDecision(MVMap.Decision.PUT);
     }
@@ -258,8 +258,9 @@ class TxDecisionMaker<K,V> extends MVMap.DecisionMaker<VersionedValue<V>> {
     public static final class PutIfAbsentDecisionMaker<K,V> extends TxDecisionMaker<K,V> {
         private final Function<K, V> oldValueSupplier;
 
-        PutIfAbsentDecisionMaker(int mapId, Transaction transaction, Function<K, V> oldValueSupplier) {
-            super(mapId, transaction);
+        PutIfAbsentDecisionMaker(MVMap<K,VersionedValue<V>> map, Transaction transaction,
+                Function<K, V> oldValueSupplier) {
+            super(map, transaction);
             this.oldValueSupplier = oldValueSupplier;
         }
 
@@ -342,8 +343,8 @@ class TxDecisionMaker<K,V> extends MVMap.DecisionMaker<VersionedValue<V>> {
 
     public static class LockDecisionMaker<K,V> extends TxDecisionMaker<K,V> {
 
-        LockDecisionMaker(int mapId, Transaction transaction) {
-            super(mapId, transaction);
+        LockDecisionMaker(MVMap<K,VersionedValue<V>> map, Transaction transaction) {
+            super(map, transaction);
         }
 
         @Override
@@ -368,9 +369,9 @@ class TxDecisionMaker<K,V> extends MVMap.DecisionMaker<VersionedValue<V>> {
 
         private final Function<K,V> snapshotValueSupplier;
 
-        RepeatableReadLockDecisionMaker(int mapId, Transaction transaction,
+        RepeatableReadLockDecisionMaker(MVMap<K,VersionedValue<V>> map, Transaction transaction,
                 DataType<VersionedValue<V>> valueType, Function<K,V> snapshotValueSupplier) {
-            super(mapId, transaction);
+            super(map, transaction);
             this.valueType = valueType;
             this.snapshotValueSupplier = snapshotValueSupplier;
         }

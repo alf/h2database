@@ -74,8 +74,7 @@ public class TransactionStore implements AutoCloseable
      * <p>
      * Key: opId, value: [ mapId, key, oldValue ].
      */
-    @SuppressWarnings("unchecked")
-    private final MVMap<Long,Record<?,?>>[] undoLogs = new MVMap[MAX_OPEN_TRANSACTIONS+1];
+    private final TransactionUndoLog[] undoLogs = new TransactionUndoLog[MAX_OPEN_TRANSACTIONS+1];
     private final MVMap.Builder<Long, Record<?,?>> undoLogBuilder;
 
     private final DataType<?> dataType;
@@ -212,7 +211,12 @@ public class TransactionStore implements AutoCloseable
         if (state.compareAndSet(OPEN, INITIALIZING)) {
             List<Transaction> leftoverTransactions = new ArrayList<>();
             for (String mapName : store.getMapNames()) {
-                if (mapName.startsWith(UNDO_LOG_NAME_PREFIX)) {
+                if (mapName.startsWith(TransactionUndoLog.VOLATILE_NAME_PREFIX)) {
+                    // it described changes to volatile maps, which did not survive the restart
+                    if (!store.isReadOnly()) {
+                        store.removeMap(mapName);
+                    }
+                } else if (mapName.startsWith(UNDO_LOG_NAME_PREFIX)) {
                     // Unexpectedly short name may be encountered upon upgrade from older version
                     // where undo log was persisted as a single map, remove it.
                     if (mapName.length() > UNDO_LOG_NAME_PREFIX.length()) {
@@ -235,7 +239,8 @@ public class TransactionStore implements AutoCloseable
                                 }
                                 try {
                                     MVMap<Long, Record<?,?>> undoLog = store.openMap(mapName, undoLogBuilder);
-                                    undoLogs[transactionId] = undoLog;
+                                    undoLogs[transactionId] = new TransactionUndoLog(store, undoLogBuilder,
+                                            transactionId, undoLog);
                                     Long lastUndoKey = undoLog.lastKey();
                                     assert lastUndoKey != null;
                                     assert getTransactionId(lastUndoKey) == transactionId;
@@ -300,7 +305,7 @@ public class TransactionStore implements AutoCloseable
     }
 
     private void markUndoLogAsCommitted(int transactionId, long commitOrder) {
-        addUndoLogRecord(transactionId, LOG_ID_MASK, new Record<>(-(int)commitOrder));
+        addUndoLogRecord(transactionId, LOG_ID_MASK, new Record<>(-(int)commitOrder), false);
     }
 
     /**
@@ -522,7 +527,7 @@ public class TransactionStore implements AutoCloseable
         if (undoLogs[transactionId] == null) {
             String undoName = getUndoLogName(transactionId);
             MVMap<Long,Record<?,?>> undoLog = store.openMap(undoName, undoLogBuilder);
-            undoLogs[transactionId] = undoLog;
+            undoLogs[transactionId] = new TransactionUndoLog(store, undoLogBuilder, transactionId, undoLog);
         }
         return transaction;
     }
@@ -547,10 +552,11 @@ public class TransactionStore implements AutoCloseable
      * @param transactionId id of the transaction
      * @param logId sequential number of the log record within transaction
      * @param record Record(mapId, key, previousValue) to add
+     * @param ofVolatileMap whether the record describes a change to a volatile map
      * @return key for the added record
      */
-    long addUndoLogRecord(int transactionId, long logId, Record<?,?> record) {
-        MVMap<Long, Record<?,?>> undoLog = undoLogs[transactionId];
+    long addUndoLogRecord(int transactionId, long logId, Record<?,?> record, boolean ofVolatileMap) {
+        TransactionUndoLog undoLog = undoLogs[transactionId];
         long undoKey = getOperationId(transactionId, logId);
         if (logId == 0 && !undoLog.isEmpty()) {
             throw DataUtils.newMVStoreException(
@@ -559,7 +565,8 @@ public class TransactionStore implements AutoCloseable
                     "is still open: {0}",
                     transactionId);
         }
-        undoLog.append(undoKey, record);
+        // in a store that is not persistent, nothing is written either way
+        undoLog.append(undoKey, record, ofVolatileMap && store.isPersistent());
         return undoKey;
     }
 
@@ -601,33 +608,34 @@ public class TransactionStore implements AutoCloseable
             // Now mark log as "committed".
             // It does not change the way this transaction is treated by others,
             // but preserves fact of commit in case of abrupt termination.
-            MVMap<Long,Record<?,?>> undoLog = undoLogs[transactionId];
+            TransactionUndoLog undoLog = undoLogs[transactionId];
             if (!recovery) {
                 markUndoLogAsCommitted(transactionId, committingTx.getVersion());
             }
 
-            Cursor<Long,Record<?,?>> cursor = undoLog.cursor(null);
-
             CommitDecisionMaker<Object> commitDecisionMaker = new CommitDecisionMaker<>(t, store.getKeysPerPage());
 
             try {
-                while (cursor.hasNext()) {
-                    long undoKey = cursor.next();
-                    Record<?, ?> record = cursor.getValue();
-                    int mapId = record.mapId;
-                    if (mapId < 0) {
-                        continue;
-                    }
-                    long entryId = getEntryId(record.oldValue, undoKey);
+                for (MVMap<Long,Record<?,?>> log : undoLog.maps()) {
+                    Cursor<Long,Record<?,?>> cursor = log.cursor(null);
+                    while (cursor.hasNext()) {
+                        long undoKey = cursor.next();
+                        Record<?, ?> record = cursor.getValue();
+                        int mapId = record.mapId;
+                        if (mapId < 0) {
+                            continue;
+                        }
+                        long entryId = getEntryId(record.oldValue, undoKey);
 
-                    if (!commitDecisionMaker.haveSeenEntry((int) entryId)) {
-                        MVMap<Object, VersionedValue<Object>> map = openMap(mapId);
-                        if (map != null && !map.isClosed()) { // might be null if map was removed later
-                            Object key = record.key;
-                            commitDecisionMaker.setUndoKey(undoKey);
-                            // second parameter (value) is not really
-                            // used by CommitDecisionMaker
-                            map.operate(key, null, commitDecisionMaker);
+                        if (!commitDecisionMaker.haveSeenEntry((int) entryId)) {
+                            MVMap<Object, VersionedValue<Object>> map = openMap(mapId);
+                            if (map != null && !map.isClosed()) { // might be null if map was removed later
+                                Object key = record.key;
+                                commitDecisionMaker.setUndoKey(undoKey);
+                                // second parameter (value) is not really
+                                // used by CommitDecisionMaker
+                                map.operate(key, null, commitDecisionMaker);
+                            }
                         }
                     }
                 }
@@ -771,17 +779,15 @@ public class TransactionStore implements AutoCloseable
     RootReference<Long,Record<?,?>>[] collectUndoLogRootReferences() {
         VersionedBitSet opentransactions = openTransactions.get();
         @SuppressWarnings("unchecked")
-        RootReference<Long,Record<?,?>>[] undoLogRootReferences = new RootReference[opentransactions.length()];
+        int length = opentransactions.length();
+        // the persistent maps of the undo logs first, then their volatile maps
+        RootReference<Long,Record<?,?>>[] undoLogRootReferences = new RootReference[2 * length];
         for (int i = opentransactions.nextSetBit(0); i >= 0; i = opentransactions.nextSetBit(i+1)) {
-            MVMap<Long,Record<?,?>> undoLog = undoLogs[i];
-            if (undoLog != null) {
-                RootReference<Long,Record<?,?>> rootReference = undoLog.getRoot();
-                if (rootReference.needFlush()) {
-                    // abort attempt to collect snapshots for all undo logs
-                    // because map's append buffer can't be flushed from a non-owning thread
-                    return null;
-                }
-                undoLogRootReferences[i] = rootReference;
+            TransactionUndoLog undoLog = undoLogs[i];
+            if (undoLog != null && !undoLog.collectRootReferences(undoLogRootReferences, i, length + i)) {
+                // abort attempt to collect snapshots for all undo logs
+                // because map's append buffer can't be flushed from a non-owning thread
+                return null;
             }
         }
         return undoLogRootReferences;
@@ -806,7 +812,7 @@ public class TransactionStore implements AutoCloseable
     private boolean isUndoEmpty() {
         VersionedBitSet openTrans = openTransactions.get();
         for (int i = openTrans.nextSetBit(0); i >= 0; i = openTrans.nextSetBit(i + 1)) {
-            MVMap<Long,Record<?,?>> undoLog = undoLogs[i];
+            TransactionUndoLog undoLog = undoLogs[i];
             if (undoLog != null && !undoLog.isEmpty()) {
                 return false;
             }
@@ -833,11 +839,11 @@ public class TransactionStore implements AutoCloseable
      */
     void rollbackTo(Transaction t, long maxLogId, long toLogId) {
         int transactionId = t.getId();
-        MVMap<Long,Record<?,?>> undoLog = undoLogs[transactionId];
+        TransactionUndoLog undoLog = undoLogs[transactionId];
         RollbackDecisionMaker decisionMaker = new RollbackDecisionMaker(this, transactionId, toLogId, t.listener);
         for (long logId = maxLogId - 1; logId >= toLogId; logId--) {
             Long undoKey = getOperationId(transactionId, logId);
-            undoLog.operate(undoKey, null, decisionMaker);
+            undoLog.holding(undoKey).operate(undoKey, null, decisionMaker);
             decisionMaker.reset();
         }
         t.lastRollback = rollbackCounter.incrementAndGet();
@@ -856,7 +862,7 @@ public class TransactionStore implements AutoCloseable
     Iterator<Change> getChanges(final Transaction t, final long maxLogId,
             final long toLogId) {
 
-        final MVMap<Long,Record<?,?>> undoLog = undoLogs[t.getId()];
+        final TransactionUndoLog undoLog = undoLogs[t.getId()];
         return new Iterator<>() {
 
             private long logId = maxLogId - 1;

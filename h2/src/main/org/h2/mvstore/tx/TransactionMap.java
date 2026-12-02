@@ -78,12 +78,12 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
     TransactionMap(Transaction transaction, MVMap<K, VersionedValue<V>> map) {
         this.transaction = transaction;
         this.map = map;
-        this.txDecisionMaker = new TxDecisionMaker<>(map.getId(), transaction);
-        this.ifAbsentDecisionMaker = new TxDecisionMaker.PutIfAbsentDecisionMaker<>(map.getId(),
+        this.txDecisionMaker = new TxDecisionMaker<>(map, transaction);
+        this.ifAbsentDecisionMaker = new TxDecisionMaker.PutIfAbsentDecisionMaker<>(map,
                 transaction, this::getFromSnapshot);
         this.lockDecisionMaker = transaction.allowNonRepeatableRead()
-                ? new TxDecisionMaker.LockDecisionMaker<>(map.getId(), transaction)
-                : new TxDecisionMaker.RepeatableReadLockDecisionMaker<>(map.getId(), transaction,
+                ? new TxDecisionMaker.LockDecisionMaker<>(map, transaction)
+                : new TxDecisionMaker.RepeatableReadLockDecisionMaker<>(map, transaction,
                         map.getValueType(), this::getFromSnapshot);
 
     }
@@ -293,7 +293,7 @@ public final class TransactionMap<K, V> extends AbstractMap<K,V> {
      * @param value to be appended
      */
     public void append(K key, V value) {
-        long undoKey = transaction.log(map.getId(), key, null);
+        long undoKey = transaction.log(map, key, null);
         long entryId = TransactionStore.getLogId(undoKey);
         map.append(key, VersionedValueUncommitted.getInstance(undoKey, value, null, entryId));
         hasChanges = true;

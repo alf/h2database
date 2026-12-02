@@ -9,11 +9,14 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.sql.Savepoint;
 import java.sql.Statement;
 import org.h2.api.ErrorCode;
 import org.h2.engine.Session;
 import org.h2.engine.SessionLocal;
 import org.h2.jdbc.JdbcConnection;
+import org.h2.mvstore.MVStore;
+import org.h2.mvstore.tx.TransactionStore;
 import org.h2.test.TestBase;
 import org.h2.test.TestDb;
 
@@ -39,6 +42,7 @@ public class TestTempTables extends TestDb {
         testTempFileResultSet();
         testTempTableResultSet();
         testTransactionalTemp();
+        testNotPersistentTemp();
         Connection c1 = getConnection("tempTables");
         testAlter(c1);
         Connection c2 = getConnection("tempTables");
@@ -202,6 +206,44 @@ public class TestTempTables extends TestDb {
         assertTrue(rs.next());
         assertFalse(rs.next());
         stat.execute("drop table test");
+        stat.execute("drop table temp");
+        conn.close();
+    }
+
+    private void testNotPersistentTemp() throws SQLException {
+        deleteDb("tempTables");
+        Connection conn = getConnection("tempTables");
+        conn.setAutoCommit(false);
+        Statement stat = conn.createStatement();
+        stat.execute("create local temporary table temp(id int primary key, name varchar) "
+                + "not persistent transactional");
+        stat.execute("insert into temp select x, 'a' || x from system_range(1, 1000)");
+        if (!config.memory) {
+            // a change to a NOT PERSISTENT table leaves nothing in a persistent undo log to write
+            MVStore store = ((SessionLocal) ((JdbcConnection) conn).getSession()).getDatabase().getStore()
+                    .getMvStore();
+            store.commit();
+            for (String name : store.getMapNames()) {
+                if (name.startsWith(TransactionStore.UNDO_LOG_NAME_PREFIX)) {
+                    assertTrue(name, store.openMap(name).isEmpty());
+                }
+            }
+        }
+        Savepoint savepoint = conn.setSavepoint();
+        stat.execute("delete from temp where id <= 500");
+        stat.execute("update temp set name = 'b' where id = 600");
+        stat.execute("insert into temp values (1001, 'c')");
+        conn.rollback(savepoint);
+        assertSingleValue(stat, "select count(*) from temp", 1000);
+        assertResult("a600", stat, "select name from temp where id = 600");
+        conn.commit();
+        stat.execute("delete from temp where id > 10");
+        assertSingleValue(stat, "select count(*) from temp", 10);
+        conn.rollback();
+        assertSingleValue(stat, "select count(*) from temp", 1000);
+        stat.execute("update temp set name = 'd' where id = 1");
+        conn.commit();
+        assertResult("d", stat, "select name from temp where id = 1");
         stat.execute("drop table temp");
         conn.close();
     }
